@@ -31,6 +31,7 @@ use cosmic::{
         event::Event,
         keyboard::{Event as KeyEvent, Key, Modifiers},
         mouse::{self, Button, Event as MouseEvent, ScrollDelta},
+        touch::Event as TouchEvent,
     },
     theme::Theme,
 };
@@ -46,9 +47,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Action, Terminal, TerminalScroll, menu::MenuState, terminal::Metadata};
+use crate::{
+    Action, Terminal, TerminalScroll,
+    menu::MenuState,
+    terminal::Metadata,
+    touch::{self, Touch},
+};
 
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Programs scroll several lines for one step of a mouse wheel. With this, the text keeps up with
+/// the finger instead of running ahead of it.
+const LINES_PER_WHEEL_STEP: f32 = 3.0;
 
 /// Drives repeated drag updates while the pointer is outside the widget.
 struct DragAutoscroll {
@@ -104,6 +114,15 @@ impl DragAutoscroll {
     }
 }
 
+/// Text that a finger selected.
+#[derive(Clone, Debug)]
+pub struct TouchSelection {
+    /// The link where the finger was lifted
+    pub link: Option<String>,
+    /// The finger was in the lower half of the terminal.
+    pub is_low: bool,
+}
+
 pub struct TerminalBox<'a, Message> {
     terminal: &'a Mutex<Terminal>,
     id: Option<Id>,
@@ -119,6 +138,8 @@ pub struct TerminalBox<'a, Message> {
     mouse_inside_boundary: Option<bool>,
     on_middle_click: Option<Box<dyn Fn() -> Message + 'a>>,
     on_open_hyperlink: Option<Box<dyn Fn(String) -> Message + 'a>>,
+    on_touch_select: Option<Box<dyn Fn(Option<TouchSelection>) -> Message + 'a>>,
+    on_zoom: Option<Box<dyn Fn(i32) -> Message + 'a>>,
     on_window_focused: Option<Box<dyn Fn() -> Message + 'a>>,
     on_window_unfocused: Option<Box<dyn Fn() -> Message + 'a>>,
     key_binds: &'a HashMap<KeyBind, Action>,
@@ -147,6 +168,8 @@ where
             on_middle_click: None,
             key_binds,
             on_open_hyperlink: None,
+            on_touch_select: None,
+            on_zoom: None,
             on_window_focused: None,
             on_window_unfocused: None,
             sharp_corners: false,
@@ -225,6 +248,21 @@ where
         self
     }
 
+    /// A finger selected text, or cleared the selection with a tap.
+    pub fn on_touch_select(
+        mut self,
+        on_touch_select: impl Fn(Option<TouchSelection>) -> Message + 'a,
+    ) -> Self {
+        self.on_touch_select = Some(Box::new(on_touch_select));
+        self
+    }
+
+    /// Two fingers change the size of the text by a number of steps.
+    pub fn on_zoom(mut self, on_zoom: impl Fn(i32) -> Message + 'a) -> Self {
+        self.on_zoom = Some(Box::new(on_zoom));
+        self
+    }
+
     pub fn on_window_focused(mut self, on_window_focused: impl Fn() -> Message + 'a) -> Self {
         self.on_window_focused = Some(Box::new(on_window_focused));
         self
@@ -278,7 +316,7 @@ where
 
         InputMethod::Enabled {
             cursor: Rectangle::new(view_position + cursor_position, Size::new(1.0, line_height)),
-            purpose: input_method::Purpose::Normal,
+            purpose: input_method::Purpose::Terminal,
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
         }
     }
@@ -929,11 +967,26 @@ where
                             shell.request_redraw();
                         }
                     }
-                    shell.request_input_method(&self.input_method(state, layout, &terminal));
+                    if let Some(distance) = state.touch.frame(Instant::now()) {
+                        let position = state.touch_position;
+                        scroll_by_finger(state, &mut terminal, position, distance);
+                    }
+                    if state.touch.is_flinging() {
+                        shell.request_redraw();
+                    }
+                    // The compositor opens the keyboard when a field becomes active. After a tap
+                    // on a terminal that is active already, leave it for one frame.
+                    if std::mem::take(&mut state.reactivate) {
+                        shell.request_input_method(&InputMethod::<&str>::Disabled);
+                        shell.request_redraw();
+                    } else {
+                        shell.request_input_method(&self.input_method(state, layout, &terminal));
+                    }
                 }
                 cosmic::iced::window::Event::Unfocused => {
                     state.is_focused = false;
                     state.autoscroll.stop();
+                    state.touch = Touch::default();
                     if let Some(on_window_unfocused) = &self.on_window_unfocused {
                         shell.publish(on_window_unfocused());
                     }
@@ -1236,6 +1289,146 @@ where
                     }
                 }
             },
+            Event::Touch(event) => {
+                let bounds = layout.bounds();
+                let now = Instant::now();
+                let origin = Vector::new(bounds.x + self.padding.left, bounds.y + self.padding.top);
+
+                match *event {
+                    TouchEvent::FingerPressed { id, position } => {
+                        // The popup takes this touch
+                        if self.context_menu_open || !cursor_position.is_over(bounds) {
+                            return;
+                        }
+                        state.touch.press(id, position, now);
+                        state.touch_position = position - origin;
+                        shell.capture_event();
+                    }
+                    TouchEvent::FingerMoved { id, position } => {
+                        match state.touch.moved(id, position, now) {
+                            touch::Action::Scroll(distance) => {
+                                state.touch_position = position - origin;
+                                let position = state.touch_position;
+                                scroll_by_finger(state, &mut terminal, position, distance);
+                                shell.request_redraw();
+                            }
+                            touch::Action::Zoom(steps) => {
+                                if let Some(on_zoom) = &self.on_zoom {
+                                    shell.publish(on_zoom(steps));
+                                }
+                            }
+                            touch::Action::Select(position) => {
+                                update_buffer_drag(
+                                    state,
+                                    &mut terminal,
+                                    buffer_size,
+                                    position,
+                                    bounds,
+                                    self.padding,
+                                    0.0,
+                                );
+                                if bounds.contains(position) {
+                                    state.autoscroll.stop();
+                                } else if state.autoscroll.is_active() {
+                                    state.autoscroll.update_pointer(position);
+                                } else {
+                                    state.autoscroll.start(position);
+                                }
+                                shell.request_redraw();
+                            }
+                            _ => {}
+                        }
+                        if state.touch.is_down() {
+                            shell.capture_event();
+                        }
+                    }
+                    TouchEvent::FingerLifted { id, position } => {
+                        if !state.touch.is_down() {
+                            return;
+                        }
+                        match state.touch.lifted(id, position, now) {
+                            touch::Action::Tap(position) => {
+                                let had_selection = terminal.term.lock().selection.take().is_some();
+                                if had_selection {
+                                    terminal.needs_update = true;
+                                } else if is_mouse_mode {
+                                    let (col, row) = cell_at(&terminal, position - origin);
+                                    for event in [
+                                        MouseEvent::ButtonPressed(Button::Left),
+                                        MouseEvent::ButtonReleased(Button::Left),
+                                    ] {
+                                        terminal.report_mouse(
+                                            Event::Mouse(event),
+                                            &state.modifiers,
+                                            col,
+                                            row,
+                                        );
+                                    }
+                                }
+                                state.reactivate = state.is_focused;
+                                state.is_focused = true;
+                                if let Some(on_touch_select) = &self.on_touch_select {
+                                    shell.publish(on_touch_select(None));
+                                }
+                            }
+                            touch::Action::Selected(position) => {
+                                state.autoscroll.stop();
+                                state.dragging = None;
+                                let (col, row) = cell_at(&terminal, position - origin);
+                                let location = terminal.viewport_to_point(TermPoint::new(
+                                    row as usize,
+                                    TermColumn(col as usize),
+                                ));
+                                let link = get_hyperlink(&terminal, location);
+                                if let Some(on_touch_select) = &self.on_touch_select {
+                                    shell.publish(on_touch_select(Some(TouchSelection {
+                                        link,
+                                        is_low: position.y > bounds.center_y(),
+                                    })));
+                                }
+                            }
+                            _ => {}
+                        }
+                        shell.request_redraw();
+                        shell.capture_event();
+                    }
+                    TouchEvent::FingerLost { id, .. } => {
+                        state.touch.lost(id);
+                        if !state.touch.is_down() {
+                            state.autoscroll.stop();
+                            state.dragging = None;
+                        }
+                    }
+                }
+            }
+            // A finger that rests arrives as a right click. Do not answer it, so that the finger
+            // is kept and can move the end of the selection.
+            Event::Mouse(event) if state.touch.is_down() => {
+                if let MouseEvent::ButtonPressed(Button::Right) = event
+                    && let Some(position) = state.touch.rested()
+                {
+                    let origin = Vector::new(
+                        layout.bounds().x + self.padding.left,
+                        layout.bounds().y + self.padding.top,
+                    );
+                    let (col, row) = cell_at(&terminal, position - origin);
+                    let location = terminal
+                        .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
+                    terminal.term.lock().selection = Some(Selection::new(
+                        SelectionType::Semantic,
+                        location,
+                        TermSide::Left,
+                    ));
+                    terminal.needs_update = true;
+                    state.dragging = Some(Dragging::Buffer {
+                        edge_scroll_remainder: 0.0,
+                        last_edge_direction: EdgeScrollDirection::None,
+                        last_edge_overshoot: 0.0,
+                        last_point: location,
+                        last_side: TermSide::Left,
+                    });
+                }
+            }
             Event::Mouse(MouseEvent::ButtonPressed(button)) => {
                 if let Some(p) = cursor_position.position_in(layout.bounds()) {
                     let x = p.x - self.padding.left;
@@ -1614,6 +1807,48 @@ where
     }
 }
 
+/// The cell at a position that is relative to the text.
+fn cell_at(terminal: &Terminal, position: Point) -> (u32, u32) {
+    let size = terminal.size();
+    let cell = |offset: f32, cell: f32, count: usize| {
+        ((offset / cell).max(0.0) as u32).min(count.saturating_sub(1) as u32)
+    };
+    (
+        cell(position.x, size.cell_width, size.columns()),
+        cell(position.y, size.cell_height, size.screen_lines()),
+    )
+}
+
+/// Scrolls the history, or the program that is running if it has the whole screen.
+fn scroll_by_finger(state: &mut State, terminal: &mut Terminal, position: Point, distance: f32) {
+    let mode = *terminal.term.lock().mode();
+    let step = ScrollDelta::Pixels {
+        x: 0.0,
+        y: distance / LINES_PER_WHEEL_STEP,
+    };
+
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        let (col, row) = cell_at(terminal, position);
+        terminal.scroll_mouse(step, &state.modifiers, col, row);
+    } else if mode.contains(TermMode::ALT_SCREEN) {
+        terminal.scroll_as_arrows(step);
+    } else {
+        let height = terminal.size().cell_height;
+        state.scroll_pixels += distance;
+        let lines = (state.scroll_pixels / height).trunc();
+        state.scroll_pixels -= lines * height;
+        if lines != 0.0 {
+            let offset = terminal.term.lock().grid().display_offset();
+            terminal.scroll(TerminalScroll::Delta(lines as i32));
+            if terminal.term.lock().grid().display_offset() == offset {
+                // At the end of the history
+                state.touch.stop();
+            }
+            terminal.needs_update = true;
+        }
+    }
+}
+
 fn get_hyperlink(
     terminal: &std::sync::MutexGuard<'_, Terminal>,
     location: TermPoint,
@@ -1948,6 +2183,11 @@ pub struct State {
     scrollbar_rect: Cell<Rectangle<f32>>,
     autoscroll: DragAutoscroll,
     preedit: Option<input_method::Preedit>,
+    touch: Touch,
+    /// The finger that scrolls, relative to the text
+    touch_position: Point,
+    /// Leave the text input for one frame, which opens the on-screen keyboard
+    reactivate: bool,
 }
 
 impl State {
@@ -1963,6 +2203,9 @@ impl State {
             scrollbar_rect: Cell::new(Rectangle::default()),
             autoscroll: DragAutoscroll::new(AUTOSCROLL_INTERVAL),
             preedit: None,
+            touch: Touch::default(),
+            touch_position: Point::ORIGIN,
+            reactivate: false,
         }
     }
 }

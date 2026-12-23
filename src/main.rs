@@ -69,11 +69,13 @@ mod menu;
 use terminal::{Terminal, TerminalPaneGrid, TerminalScroll};
 mod terminal;
 
-use terminal_box::terminal_box;
+use terminal_box::{TouchSelection, terminal_box};
 
 use crate::dnd::DndDrop;
 use crate::menu::MenuState;
 mod terminal_box;
+
+mod touch;
 
 #[cfg(feature = "password_manager")]
 mod password_manager;
@@ -453,6 +455,9 @@ pub enum Message {
     TermEventTx(mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, TermEvent)>),
     ToggleFullscreen,
     ToggleContextPage(ContextPage),
+    TouchSelect(pane_grid::Pane, Option<TouchSelection>),
+    TouchSelection(Action),
+    TouchZoom(pane_grid::Pane, i32),
     UpdateDefaultProfile((bool, ProfileId)),
     UseBrightBold(bool),
     WindowClose,
@@ -485,6 +490,8 @@ struct ShortcutConflict {
 /// The [`App`] stores application-specific state.
 pub struct App {
     core: Core,
+    /// A finger selected text in this pane.
+    touch_selection: Option<(pane_grid::Pane, TouchSelection)>,
     about: About,
     pane_model: TerminalPaneGrid,
     config_handler: Option<cosmic_config::Config>,
@@ -760,6 +767,42 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// What to do with the text that a finger selected.
+    fn touch_selection_bar(&self, has_link: bool) -> Element<'_, Message> {
+        let cosmic_theme::Spacing {
+            space_xs,
+            space_xxs,
+            ..
+        } = self.core().system_theme().cosmic().spacing;
+        let button = |label, action| {
+            button::text(label)
+                .on_press(Message::TouchSelection(action))
+                .height(Length::Fixed(48.0))
+                .padding([0, space_xs])
+        };
+
+        let mut row = widget::row::with_capacity(6)
+            .push(button(fl!("copy"), Action::Copy))
+            .push(button(fl!("paste"), Action::Paste))
+            .push(button(fl!("select-all"), Action::SelectAll))
+            .align_y(Alignment::Center)
+            .spacing(space_xxs);
+        if has_link {
+            row = row.push(button(fl!("open-link"), Action::LaunchUrlByMenu));
+        }
+        let row = row.push(widget::space::horizontal()).push(
+            button::custom(icon_cache_get("window-close-symbolic", 16))
+                .on_press(Message::TouchSelect(self.pane_model.focused(), None))
+                .padding(space_xs + 4)
+                .class(style::Button::Icon),
+        );
+
+        widget::layer_container(row)
+            .layer(cosmic_theme::Layer::Primary)
+            .padding([0, space_xxs])
+            .into()
     }
 
     fn update_focus(&self) -> Task<Message> {
@@ -1843,6 +1886,7 @@ impl Application for App {
         let key_binds = key_binds(&flags.shortcuts_config);
         let mut app = Self {
             core,
+            touch_selection: None,
             about,
             pane_model,
             config_handler: flags.config_handler,
@@ -3213,6 +3257,52 @@ impl Application for App {
                     log::error!("failed to get current executable path: {}", err);
                 }
             },
+            Message::TouchSelect(pane, selection) => {
+                if selection.is_none()
+                    && let Some(tab_model) = self.pane_model.panes.get(pane)
+                    && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(tab_model.active())
+                {
+                    let mut terminal = terminal.lock().unwrap();
+                    if terminal.term.lock().selection.take().is_some() {
+                        terminal.needs_update = true;
+                    }
+                }
+                self.touch_selection = selection.map(|selection| (pane, selection));
+                if self.pane_model.focused() != pane {
+                    return self.update(Message::PaneClicked(pane));
+                }
+            }
+            Message::TouchSelection(action) => {
+                let link = self
+                    .touch_selection
+                    .as_ref()
+                    .and_then(|(_, selection)| selection.link.clone());
+                let task = match action {
+                    Action::LaunchUrlByMenu => match link {
+                        Some(link) => self.update(Message::LaunchUrl(link)),
+                        None => Task::none(),
+                    },
+                    // Stay here to copy it
+                    Action::SelectAll => {
+                        return self.update(Message::SelectAll(None));
+                    }
+                    action => self.update(action.message(None)),
+                };
+                return Task::batch([
+                    task,
+                    self.update(Message::TouchSelect(self.pane_model.focused(), None)),
+                ]);
+            }
+            Message::TouchZoom(pane, steps) => {
+                self.pane_model.set_focus(pane);
+                for _ in 0..steps.unsigned_abs() {
+                    let _ = self.update_render_active_pane_zoom(if steps > 0 {
+                        Message::ZoomIn
+                    } else {
+                        Message::ZoomOut
+                    });
+                }
+            }
             Message::WindowFocused => {
                 if !self.core.window.show_context {
                     self.pane_model.update_terminal_focus();
@@ -3408,6 +3498,8 @@ impl Application for App {
                     .on_context_menu(move |menu_state| Message::TabContextMenu(pane, menu_state))
                     .on_middle_click(move || Message::MiddleClick(pane, Some(entity_middle_click)))
                     .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
+                    .on_touch_select(move |selection| Message::TouchSelect(pane, selection))
+                    .on_zoom(move |steps| Message::TouchZoom(pane, steps))
                     .on_window_focused(|| Message::WindowFocused)
                     .on_window_unfocused(|| Message::WindowUnfocused)
                     .opacity(if t.transparent {
@@ -3448,7 +3540,24 @@ impl Application for App {
                 if let Some(window_id) = self.core.main_window_id() {
                     context_menu = context_menu.window_id(window_id);
                 }
-                tab_column = tab_column.push(context_menu);
+                // Above the text, and away from the finger. Next to it, the terminal would change
+                // its size and move the text that was just selected.
+                // Always a stack, so that the terminal keeps its state and its keyboard focus.
+                let mut stack = iced::widget::Stack::with_capacity(2).push(context_menu);
+                if let Some((selected, selection)) = &self.touch_selection
+                    && *selected == pane
+                {
+                    stack = stack.push(
+                        widget::container(self.touch_selection_bar(selection.link.is_some()))
+                            .height(Length::Fill)
+                            .align_y(if selection.is_low {
+                                Alignment::Start
+                            } else {
+                                Alignment::End
+                            }),
+                    );
+                }
+                tab_column = tab_column.push(stack);
             }
 
             //Only draw find in the currently focused pane
