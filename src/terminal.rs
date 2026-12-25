@@ -54,6 +54,10 @@ pub const MIN_CURSOR_CONTRAST: f64 = 1.5;
 /// A regex expression can start or end outside the visible screen. Therefore, without this constant, some regular expressions would not match at the top and bottom.
 pub const MAX_SEARCH_LINES: usize = 100;
 
+/// Updates that a shaped line stays in the cache after it was last shaped. Every line of output has
+/// its own entry, so a program that prints a lot fills the memory if they stay for long.
+const SHAPE_RUN_KEEP_UPDATES: u64 = 64;
+
 /// https://github.com/alacritty/alacritty/blob/4a7728bf7fac06a35f27f6c4f31e0d9214e5152b/alacritty/src/config/ui_config.rs#L36-L39
 fn url_regex_search() -> RegexSearch {
     let url_regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
@@ -1007,7 +1011,7 @@ impl Terminal {
             {
                 let mut font_system = font_system().write().unwrap();
                 buffer.shape_until_scroll(font_system.raw(), true);
-                font_system.raw().shape_run_cache.trim(1024);
+                font_system.raw().shape_run_cache.trim(SHAPE_RUN_KEEP_UPDATES);
             }
         }
 
