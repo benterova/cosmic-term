@@ -361,15 +361,12 @@ where
     ) -> layout::Node {
         let limits = limits.width(Length::Fill).height(Length::Fill);
 
-        let mut terminal = self.terminal.lock().unwrap();
+        let terminal = self.terminal.lock().unwrap();
 
         //TODO: set size?
 
-        // Update if needed
-        if terminal.needs_update {
-            terminal.update();
-            terminal.needs_update = false;
-        }
+        // The text is updated when a frame is drawn, because layout also runs between frames and
+        // the size does not depend on the text
 
         // Calculate layout lines
         terminal.with_buffer(|buffer| {
@@ -1004,6 +1001,11 @@ where
                     }
                     if state.touch.is_flinging() {
                         shell.request_redraw();
+                    }
+                    // The input method needs the position of the cursor in the new text
+                    if terminal.needs_update {
+                        terminal.update();
+                        terminal.needs_update = false;
                     }
                     // The compositor opens the keyboard when a field becomes active. After a tap
                     // on a terminal that is active already, leave it for one frame.

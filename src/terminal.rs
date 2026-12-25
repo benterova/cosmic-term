@@ -31,7 +31,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Instant,
 };
@@ -103,10 +103,20 @@ pub struct EventProxy(
     pane_grid::Pane,
     segmented_button::Entity,
     mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, Event)>,
+    /// The application was told that the text changed, and has not read it since.
+    Arc<AtomicBool>,
 );
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
+        // A program that prints a lot changes the text many times in a frame, or while its tab is
+        // hidden. One message is enough until the text is read.
+        if matches!(event, Event::Wakeup | Event::MouseCursorDirty)
+            && self.3.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+
         //TODO: handle error
         let _ = self.2.send((self.0, self.1, event));
     }
@@ -253,6 +263,7 @@ pub struct Terminal {
     pub active_hyperlink_id: Option<String>,
     bold_font_weight: Weight,
     buffer: Arc<Buffer>,
+    change_reported: Arc<AtomicBool>,
     is_focused: bool,
     colors: Colors,
     default_attrs: Attrs<'static>,
@@ -329,7 +340,8 @@ impl Terminal {
             cell_width,
             cell_height,
         };
-        let event_proxy = EventProxy(pane, entity, event_tx);
+        let change_reported = Arc::new(AtomicBool::new(false));
+        let event_proxy = EventProxy(pane, entity, event_tx, change_reported.clone());
         let term = Arc::new(FairMutex::new(Term::new(
             config,
             &size,
@@ -355,6 +367,7 @@ impl Terminal {
             regex_matches: Vec::new(),
             bold_font_weight: Weight(bold_font_weight),
             buffer: Arc::new(buffer),
+            change_reported,
             colors,
             context_menu: None,
             default_attrs,
@@ -829,6 +842,9 @@ impl Terminal {
         const LRI: char = '\u{2066}';
 
         let instant = Instant::now();
+
+        // Before the text is read, so that a change from now on is reported again
+        self.change_reported.store(false, Ordering::SeqCst);
 
         // Only keep default
         self.metadata_set.truncate(1);
@@ -1456,5 +1472,30 @@ mod tests {
         assert_eq!(rows(&term, 1), "abcd");
         term.scroll_display(TerminalScroll::Top);
         assert_eq!(rows(&term, 0), "abc");
+    }
+
+    #[test]
+    fn changes_are_reported_once_until_the_text_is_read() {
+        let (_, pane) = pane_grid::State::new(());
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let reported = Arc::new(AtomicBool::new(false));
+        let proxy = EventProxy(
+            pane,
+            segmented_button::Entity::default(),
+            event_tx,
+            reported.clone(),
+        );
+
+        proxy.send_event(Event::Wakeup);
+        proxy.send_event(Event::Wakeup);
+        proxy.send_event(Event::MouseCursorDirty);
+        proxy.send_event(Event::Bell);
+        assert!(matches!(event_rx.try_recv(), Ok((_, _, Event::Wakeup))));
+        assert!(matches!(event_rx.try_recv(), Ok((_, _, Event::Bell))));
+        assert!(event_rx.try_recv().is_err());
+
+        reported.store(false, Ordering::SeqCst);
+        proxy.send_event(Event::Wakeup);
+        assert!(event_rx.try_recv().is_ok());
     }
 }
