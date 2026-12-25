@@ -301,7 +301,10 @@ where
         let mut cursor_position = Vector::<f32>::ZERO;
         let mut line_height = 0.0;
         terminal.with_buffer(|buffer| {
-            let layout = buffer.layout_runs().nth(line as usize).unwrap();
+            let layout = buffer
+                .layout_runs()
+                .nth(terminal.rows_above() + line as usize)
+                .unwrap();
             for glyph in layout.glyphs {
                 cursor_position.x += glyph.w;
                 let ch_width = if glyph.w > width { 2 } else { 1 };
@@ -310,7 +313,9 @@ where
                 }
                 col -= ch_width;
             }
-            cursor_position.y = layout.line_top;
+            // Without the part of a line that a finger scrolled, so that the compositor does not get
+            // a new position in every frame
+            cursor_position.y = layout.line_top - terminal.rows_above() as f32 * layout.line_height;
             line_height = layout.line_height;
         });
 
@@ -413,7 +418,7 @@ where
 
         if let Some(p) = cursor_position.position_in(layout.bounds()) {
             let terminal = self.terminal.lock().unwrap();
-            let buffer_size = terminal.with_buffer(|buffer| buffer.size());
+            let buffer_size = terminal.view_size();
 
             let x = p.x - self.padding.left;
             let y = p.y - self.padding.top;
@@ -424,10 +429,8 @@ where
             {
                 if state.modifiers.contains(Modifiers::CTRL) {
                     let col = x / terminal.size().cell_width;
-                    let row = y / terminal.size().cell_height;
 
-                    let location = terminal
-                        .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
+                    let location = terminal.point_at(col, y);
                     if get_hyperlink(&terminal, location).is_some() {
                         return mouse::Interaction::Pointer;
                     }
@@ -445,7 +448,7 @@ where
         tree: &widget::Tree,
         renderer: &mut Renderer,
         theme: &Theme,
-        _style: &renderer::Style,
+        style: &renderer::Style,
         layout: Layout<'_>,
         cursor_position: mouse::Cursor,
         viewport: &Rectangle,
@@ -543,6 +546,23 @@ where
                     },
                 ),
             );
+        }
+
+        // A finger scrolls by pixels, so the rows at both ends can be visible in part
+        let scroll_offset = terminal.scroll_offset(style.scale_factor as f32);
+        let cell_height = terminal.size().cell_height;
+        let rows_above = terminal.rows_above();
+        let text_position =
+            view_position + Vector::new(0.0, scroll_offset - rows_above as f32 * cell_height);
+        let text_bounds = Rectangle::new(
+            view_position,
+            Size::new(
+                view_w as f32,
+                terminal.size().screen_lines() as f32 * cell_height,
+            ),
+        );
+        if rows_above > 0 {
+            renderer.start_layer(text_bounds);
         }
 
         // Render cell backgrounds that do not match default
@@ -751,7 +771,7 @@ where
                     end_x: 0.0,
                     line_height: buffer.metrics().line_height,
                     line_top: run.line_top,
-                    view_position,
+                    view_position: text_position,
                     metadata_set,
                 };
                 for glyph in run.glyphs {
@@ -763,10 +783,14 @@ where
 
         renderer.fill_raw(Raw {
             buffer: terminal.buffer_weak(),
-            position: view_position,
+            position: text_position,
             color: Color::from_rgba(1.0, 1.0, 1.0, 1.0), // TODO
             clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
         });
+
+        if rows_above > 0 {
+            renderer.end_layer();
+        }
 
         // Draw scrollbar
         if let Some((start, end)) = terminal.scrollbar() {
@@ -861,6 +885,10 @@ where
                     .unwrap_or(Color::WHITE); // TODO default color from theme?
                 let width = terminal.size().cell_width;
                 let height = terminal.size().cell_height;
+                let view_position = view_position + Vector::new(0.0, scroll_offset);
+                if rows_above > 0 {
+                    renderer.start_layer(text_bounds);
+                }
                 let top_left = view_position
                     + Vector::new((col as f32 * width).floor(), (line as f32 * height).floor());
                 match cursor.shape {
@@ -911,6 +939,9 @@ where
                     }
                     CursorShape::Block | CursorShape::Hidden => {} // Block is handled seperately
                 }
+                if rows_above > 0 {
+                    renderer.end_layer();
+                }
             }
         }
 
@@ -935,7 +966,7 @@ where
         let state = tree.state.downcast_mut::<State>();
         let scrollbar_rect = state.scrollbar_rect.get();
         let mut terminal = self.terminal.lock().unwrap();
-        let buffer_size = terminal.with_buffer(|buffer| buffer.size());
+        let buffer_size = terminal.view_size();
 
         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
@@ -1147,11 +1178,7 @@ where
                         let y = p.y - self.padding.top;
                         //TODO: better calculation of position
                         let col = x / terminal.size().cell_width;
-                        let row = y / terminal.size().cell_height;
-                        Some(terminal.viewport_to_point(TermPoint::new(
-                            row as usize,
-                            TermColumn(col as usize),
-                        )))
+                        Some(terminal.point_at(col, y))
                     } else {
                         None
                     };
@@ -1374,11 +1401,7 @@ where
                             touch::Action::Selected(position) => {
                                 state.autoscroll.stop();
                                 state.dragging = None;
-                                let (col, row) = cell_at(&terminal, position - origin);
-                                let location = terminal.viewport_to_point(TermPoint::new(
-                                    row as usize,
-                                    TermColumn(col as usize),
-                                ));
+                                let location = point_at_finger(&terminal, position - origin);
                                 let link = get_hyperlink(&terminal, location);
                                 if let Some(on_touch_select) = &self.on_touch_select {
                                     shell.publish(on_touch_select(Some(TouchSelection {
@@ -1411,9 +1434,7 @@ where
                         layout.bounds().x + self.padding.left,
                         layout.bounds().y + self.padding.top,
                     );
-                    let (col, row) = cell_at(&terminal, position - origin);
-                    let location = terminal
-                        .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
+                    let location = point_at_finger(&terminal, position - origin);
                     terminal.term.lock().selection = Some(Selection::new(
                         SelectionType::Semantic,
                         location,
@@ -1472,10 +1493,7 @@ where
                                     } else {
                                         ClickKind::Single
                                     };
-                                let location = terminal.viewport_to_point(TermPoint::new(
-                                    row as usize,
-                                    TermColumn(col as usize),
-                                ));
+                                let location = terminal.point_at(col, y);
                                 let side = if col.fract() < 0.5 {
                                     TermSide::Left
                                 } else {
@@ -1528,8 +1546,8 @@ where
                                 && x < (scrollbar_rect.x + scrollbar_rect.width)
                             {
                                 if terminal.scrollbar().is_some() {
-                                    let scroll_ratio = terminal
-                                        .with_buffer(|buffer| y / buffer.size().1.unwrap_or(1.0));
+                                    let scroll_ratio =
+                                        terminal.view_size().1.map_or(y, |height| y / height);
                                     terminal.scroll_to(scroll_ratio);
                                     if let Some(start_scroll) = terminal.scrollbar() {
                                         state.dragging = Some(Dragging::Scrollbar {
@@ -1556,12 +1574,8 @@ where
                                         let y = p.y - self.padding.top;
                                         //TODO: better calculation of position
                                         let col = x / terminal.size().cell_width;
-                                        let row = y / terminal.size().cell_height;
 
-                                        let location = terminal.viewport_to_point(TermPoint::new(
-                                            row as usize,
-                                            TermColumn(col as usize),
-                                        ));
+                                        let location = terminal.point_at(col, y);
                                         update_active_regex_match(
                                             &mut terminal,
                                             Some(location),
@@ -1601,8 +1615,7 @@ where
                     let col = x / terminal.size().cell_width;
                     let row = y / terminal.size().cell_height;
 
-                    let location = terminal
-                        .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
+                    let location = terminal.point_at(col, y);
                     if state.modifiers.control()
                         && let Some(on_open_hyperlink) = &self.on_open_hyperlink
                         && let Some(hyperlink) = get_hyperlink(&terminal, location)
@@ -1663,10 +1676,7 @@ where
                         //TODO: better calculation of position
                         let col = x / terminal.size().cell_width;
                         let row = y / terminal.size().cell_height;
-                        let location = terminal.viewport_to_point(TermPoint::new(
-                            row as usize,
-                            TermColumn(col as usize),
-                        ));
+                        let location = terminal.point_at(col, y);
                         update_active_regex_match(
                             &mut terminal,
                             Some(location),
@@ -1706,9 +1716,8 @@ where
                             let y = p_global.y - bounds.y - self.padding.top;
                             let start_y = *start_y;
                             let start_scroll = *start_scroll;
-                            let scroll_offset = terminal.with_buffer(|buffer| {
-                                (y - start_y) / buffer.size().1.unwrap_or(1.0)
-                            });
+                            let scroll_offset =
+                                (y - start_y) / terminal.view_size().1.unwrap_or(1.0);
                             terminal.scroll_to(start_scroll.0 + scroll_offset);
                             shell.capture_event();
                         }
@@ -1784,12 +1793,8 @@ where
                         let y = p.y - self.padding.top;
                         //TODO: better calculation of position
                         let col = x / terminal.size().cell_width;
-                        let row = y / terminal.size().cell_height;
 
-                        let location = terminal.viewport_to_point(TermPoint::new(
-                            row as usize,
-                            TermColumn(col as usize),
-                        ));
+                        let location = terminal.point_at(col, y);
                         update_active_regex_match(
                             &mut terminal,
                             Some(location),
@@ -1819,6 +1824,19 @@ fn cell_at(terminal: &Terminal, position: Point) -> (u32, u32) {
     )
 }
 
+/// The point in the history at a position that is relative to the text.
+fn point_at_finger(terminal: &Terminal, position: Point) -> TermPoint {
+    let (col, _) = cell_at(terminal, position);
+    terminal.point_at(col as f32, inside_text(terminal, position.y))
+}
+
+/// The nearest height that is on a row.
+fn inside_text(terminal: &Terminal, y: f32) -> f32 {
+    let size = terminal.size();
+    y.min(size.screen_lines() as f32 * size.cell_height - 1.0)
+        .max(0.0)
+}
+
 /// Scrolls the history, or the program that is running if it has the whole screen.
 fn scroll_by_finger(state: &mut State, terminal: &mut Terminal, position: Point, distance: f32) {
     let mode = *terminal.term.lock().mode();
@@ -1832,20 +1850,9 @@ fn scroll_by_finger(state: &mut State, terminal: &mut Terminal, position: Point,
         terminal.scroll_mouse(step, &state.modifiers, col, row);
     } else if mode.contains(TermMode::ALT_SCREEN) {
         terminal.scroll_as_arrows(step);
-    } else {
-        let height = terminal.size().cell_height;
-        state.scroll_pixels += distance;
-        let lines = (state.scroll_pixels / height).trunc();
-        state.scroll_pixels -= lines * height;
-        if lines != 0.0 {
-            let offset = terminal.term.lock().grid().display_offset();
-            terminal.scroll(TerminalScroll::Delta(lines as i32));
-            if terminal.term.lock().grid().display_offset() == offset {
-                // At the end of the history
-                state.touch.stop();
-            }
-            terminal.needs_update = true;
-        }
+    } else if !terminal.scroll_pixels(distance) {
+        // At the end of the history
+        state.touch.stop();
     }
 }
 
@@ -2134,27 +2141,24 @@ fn update_buffer_drag(
     let buffer_height = buffer_size.1.unwrap_or(size.height as f32);
     let max_row_index = (size.screen_lines().saturating_sub(1)) as f32;
     let max_col_index = (size.columns().saturating_sub(1)) as f32;
-    let (scroll_delta, adjusted_row, new_remainder, new_direction, new_overshoot) =
-        edge_scroll_adjustment(
-            y,
-            buffer_height,
-            size.cell_height,
-            max_row_index,
-            *edge_scroll_remainder,
-            *last_edge_direction,
-            *last_edge_overshoot,
-            forced_increment,
-        );
+    let (scroll_delta, _, new_remainder, new_direction, new_overshoot) = edge_scroll_adjustment(
+        y,
+        buffer_height,
+        size.cell_height,
+        max_row_index,
+        *edge_scroll_remainder,
+        *last_edge_direction,
+        *last_edge_overshoot,
+        forced_increment,
+    );
     *edge_scroll_remainder = new_remainder;
     *last_edge_direction = new_direction;
     *last_edge_overshoot = new_overshoot;
     let col = (x / size.cell_width).clamp(0.0, max_col_index);
-    let row = adjusted_row.clamp(0.0, max_row_index);
     if scroll_delta != 0 {
         terminal.scroll(TerminalScroll::Delta(scroll_delta));
     }
-    let location =
-        terminal.viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
+    let location = terminal.point_at(col, inside_text(terminal, y));
     let side = if col.fract() < 0.5 {
         TermSide::Left
     } else {

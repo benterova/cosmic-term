@@ -2,7 +2,7 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, Notify, OnResize, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
-    grid::Dimensions,
+    grid::{Dimensions, Grid, Indexed},
     index::{Boundary, Column, Direction, Line, Point, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
@@ -11,7 +11,6 @@ use alacritty_terminal::{
         cell::Flags,
         color::{self, Colors},
         search::RegexSearch,
-        viewport_to_point,
     },
     tty::{self, Options},
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
@@ -26,6 +25,7 @@ use cosmic_text::{
 use indexmap::IndexSet;
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashMap,
     fs, io, mem,
     path::PathBuf,
@@ -259,6 +259,10 @@ pub struct Terminal {
     dim_font_weight: Weight,
     mouse_reporter: MouseReporter,
     notifier: Notifier,
+    /// The view shows a part of one more row above the first whole one.
+    has_row_above: bool,
+    /// How far the text is below a whole line, in pixels, after a finger scrolled it
+    scroll_offset: Cell<f32>,
     search_regex_opt: Option<RegexSearch>,
     search_value: String,
     shell_pid: Option<u32>,
@@ -360,6 +364,8 @@ impl Terminal {
             needs_update: true,
             notifier,
             profile_id_opt,
+            has_row_above: false,
+            scroll_offset: Cell::new(0.0),
             search_regex_opt: None,
             search_value: String::new(),
             shell_pid,
@@ -384,6 +390,24 @@ impl Terminal {
     /// Get the internal [`Buffer`], mutably
     pub fn with_buffer_mut<F: FnOnce(&mut Buffer) -> T, T>(&mut self, f: F) -> T {
         f(Arc::make_mut(&mut self.buffer))
+    }
+
+    /// The size of the view, without the row above it
+    pub fn view_size(&self) -> (Option<f32>, Option<f32>) {
+        let (width, height) = self.buffer.size();
+        let above = self.rows_above() as f32 * self.size.cell_height;
+        (width, height.map(|height| height - above))
+    }
+
+    /// Rows in the buffer before the first whole row of the view
+    pub fn rows_above(&self) -> usize {
+        usize::from(self.has_row_above)
+    }
+
+    /// How far the text is below a whole line. Whole pixels of the screen keep the letters and
+    /// their backgrounds together.
+    pub fn scroll_offset(&self, scale_factor: f32) -> f32 {
+        (self.scroll_offset.get() * scale_factor).round() / scale_factor
     }
 
     pub fn colors(&self) -> &Colors {
@@ -503,6 +527,8 @@ impl Terminal {
             self.with_buffer_mut(|buffer| {
                 buffer.set_size(Some(width as f32), Some(height as f32));
             });
+            self.has_row_above = false;
+            self.scroll_offset.set(0.0);
 
             self.needs_update = true;
 
@@ -510,11 +536,37 @@ impl Terminal {
         }
     }
 
+    /// Scrolls by whole lines.
     pub fn scroll(&self, scroll: TerminalScroll) {
+        self.scroll_offset.set(0.0);
         self.term.lock().scroll_display(scroll);
     }
 
+    /// Scrolls the history by pixels, towards older lines if `distance` is positive. Returns
+    /// whether there is more to scroll.
+    pub fn scroll_pixels(&mut self, distance: f32) -> bool {
+        let mut term = self.term.lock();
+        let lines = term.grid().display_offset();
+        let (new_lines, offset, at_end) = scroll_position(
+            lines,
+            self.scroll_offset.get(),
+            distance,
+            term.grid().history_size(),
+            self.size.cell_height,
+        );
+        if new_lines != lines {
+            term.scroll_display(TerminalScroll::Delta(new_lines as i32 - lines as i32));
+            self.needs_update = true;
+        }
+        self.scroll_offset.set(offset);
+        if offset > 0.0 && !self.has_row_above {
+            self.needs_update = true;
+        }
+        !at_end
+    }
+
     pub fn scroll_to(&self, ratio: f32) {
+        self.scroll_offset.set(0.0);
         let mut term = self.term.lock();
         let grid = term.grid();
         let total = grid.history_size() + grid.screen_lines();
@@ -533,9 +585,10 @@ impl Terminal {
             let total = grid.history_size() + grid.screen_lines();
             let start = total - grid.display_offset() - grid.screen_lines();
             let end = total - grid.display_offset();
+            let offset = self.scroll_offset.get() / self.size.cell_height;
             Some((
-                (start as f32) / (total as f32),
-                (end as f32) / (total as f32),
+                (start as f32 - offset) / (total as f32),
+                (end as f32 - offset) / (total as f32),
             ))
         } else {
             None
@@ -606,6 +659,7 @@ impl Terminal {
                 None,
             ) {
                 // Scroll to match
+                self.scroll_offset.set(0.0);
                 if forwards {
                     term.scroll_to_point(*search_match.end());
                 } else {
@@ -797,10 +851,28 @@ impl Terminal {
                 }
                 term.reset_damage();
 
+                // A program with the whole screen and the oldest line have nothing above
+                if term
+                    .mode()
+                    .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+                    || term.grid().display_offset() >= term.grid().history_size()
+                {
+                    self.scroll_offset.set(0.0);
+                }
+                let has_row_above = self.scroll_offset.get() > 0.0;
+                if self.has_row_above != has_row_above {
+                    self.has_row_above = has_row_above;
+                    // Rows below the height of the buffer are not drawn
+                    let above = f32::from(u8::from(has_row_above)) * self.size.cell_height;
+                    buffer.set_size(buffer.size().0, Some(self.size.height as f32 + above));
+                }
+                let rows_above = usize::from(has_row_above);
+
                 self.regex_matches.clear();
                 {
                     let mut regex_matches: Vec<_> =
-                        visible_regex_match_iter(&term, &mut self.url_regex_search).collect();
+                        visible_regex_match_iter(&term, &mut self.url_regex_search, rows_above)
+                            .collect();
                     self.regex_matches
                         .extend(regex_matches.drain(..).flat_map(|rm| -> Vec<_> {
                             HintPostProcessor::new(&term, &mut self.url_regex_search, rm).collect()
@@ -813,7 +885,7 @@ impl Terminal {
                     .and_then(|selection| selection.to_range(&term));
 
                 let grid = term.grid();
-                for indexed in grid.display_iter() {
+                for indexed in view_cells(grid, rows_above) {
                     if indexed.point.line != last_point.unwrap_or(indexed.point).line {
                         while line_i >= buffer.lines.len() {
                             buffer.lines.push(BufferLine::new(
@@ -1013,7 +1085,10 @@ impl Terminal {
             {
                 let mut font_system = font_system().write().unwrap();
                 buffer.shape_until_scroll(font_system.raw(), true);
-                font_system.raw().shape_run_cache.trim(SHAPE_RUN_KEEP_UPDATES);
+                font_system
+                    .raw()
+                    .shape_run_cache
+                    .trim(SHAPE_RUN_KEEP_UPDATES);
             }
         }
 
@@ -1022,9 +1097,19 @@ impl Terminal {
         self.buffer.redraw()
     }
 
-    pub fn viewport_to_point(&self, point: Point<usize>) -> Point {
+    /// The cell at a column and at a height in pixels in the view
+    pub fn point_at(&self, col: f32, y: f32) -> Point {
         let term = self.term.lock();
-        viewport_to_point(term.grid().display_offset(), point)
+        let grid = term.grid();
+        let first = Line(-(grid.display_offset() as i32));
+        let offset = self.scroll_offset.get();
+        let row = ((y - offset) / self.size.cell_height).floor() as i32;
+        let line = if offset > 0.0 {
+            (first + row.max(-1)).max(grid.topmost_line())
+        } else {
+            first + row.max(0)
+        };
+        Point::new(line, Column(col as usize))
     }
 
     pub fn report_mouse(
@@ -1104,15 +1189,49 @@ impl Terminal {
         }
     }
 }
+
+/// Moves a view that is `lines` and `offset` pixels above the newest line. Returns the new lines and
+/// offset, and whether the view is at an end of the history.
+fn scroll_position(
+    lines: usize,
+    offset: f32,
+    distance: f32,
+    history: usize,
+    cell_height: f32,
+) -> (usize, f32, bool) {
+    let position = offset + distance;
+    let whole = (position / cell_height).floor();
+    let target = lines as i64 + whole as i64;
+
+    if target < 0 {
+        (0, 0.0, true)
+    } else if target >= history as i64 {
+        // Nothing is above the oldest line
+        (history, 0.0, distance > 0.0)
+    } else {
+        (target as usize, position - whole * cell_height, false)
+    }
+}
+
+/// Iterate over all visible cells, and over the cells of some rows above them.
+fn view_cells<T>(grid: &Grid<T>, rows_above: usize) -> impl Iterator<Item = Indexed<&T>> {
+    let first = Line(-(grid.display_offset() as i32) - rows_above as i32);
+    // The iterator starts after this point
+    grid.iter_from(Point::new(first - 1, grid.last_column()))
+        .take((grid.screen_lines() + rows_above) * grid.columns())
+}
+
 /// Iterate over all visible regex matches.
 /// This includes the screen +- 100 lines (MAX_SEARCH_LINES).
 /// display/hint.rs
 pub fn visible_regex_match_iter<'a, T>(
     term: &'a Term<T>,
     regex: &'a mut RegexSearch,
+    rows_above: usize,
 ) -> impl Iterator<Item = alacritty_terminal::term::search::Match> + 'a {
-    let viewport_start = Line(-(term.grid().display_offset() as i32));
-    let viewport_end = viewport_start + term.bottommost_line();
+    let first_row = Line(-(term.grid().display_offset() as i32));
+    let viewport_start = first_row - rows_above;
+    let viewport_end = first_row + term.bottommost_line();
     let mut start = term.line_search_left(Point::new(viewport_start, Column(0)));
     let mut end = term.line_search_right(Point::new(viewport_end, Column(0)));
     start.line = start.line.max(viewport_start - MAX_SEARCH_LINES);
@@ -1281,5 +1400,61 @@ impl Drop for Terminal {
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
+
+    const HEIGHT: f32 = 20.0;
+
+    #[test]
+    fn small_distances_add_up_to_lines() {
+        assert_eq!(scroll_position(0, 0.0, 15.0, 9, HEIGHT), (0, 15.0, false));
+        assert_eq!(scroll_position(0, 15.0, 15.0, 9, HEIGHT), (1, 10.0, false));
+        assert_eq!(scroll_position(1, 10.0, -15.0, 9, HEIGHT), (0, 15.0, false));
+        assert_eq!(scroll_position(2, 5.0, 50.0, 9, HEIGHT), (4, 15.0, false));
+    }
+
+    #[test]
+    fn scrolling_ends_on_a_whole_line() {
+        // The newest line
+        assert_eq!(scroll_position(0, 5.0, -8.0, 9, HEIGHT), (0, 0.0, true));
+        assert_eq!(scroll_position(3, 5.0, -900.0, 9, HEIGHT), (0, 0.0, true));
+        // The oldest line
+        assert_eq!(scroll_position(8, 5.0, 18.0, 9, HEIGHT), (9, 0.0, true));
+        assert_eq!(scroll_position(9, 0.0, -5.0, 9, HEIGHT), (8, 15.0, false));
+        // No history
+        assert_eq!(scroll_position(0, 0.0, 5.0, 0, HEIGHT), (0, 0.0, true));
+    }
+
+    fn rows<T: EventListener>(term: &Term<T>, rows_above: usize) -> String {
+        view_cells(term.grid(), rows_above)
+            .filter(|indexed| indexed.point.column == Column(0))
+            .map(|indexed| indexed.cell.c)
+            .collect()
+    }
+
+    #[test]
+    fn the_view_can_have_a_row_above() {
+        let size = Size {
+            width: 30,
+            height: 60,
+            cell_width: 10.0,
+            cell_height: HEIGHT,
+        };
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+
+        assert_eq!(rows(&term, 0), "def");
+        assert_eq!(rows(&term, 1), "cdef");
+        term.scroll_display(TerminalScroll::Delta(2));
+        assert_eq!(rows(&term, 0), "bcd");
+        assert_eq!(rows(&term, 1), "abcd");
+        term.scroll_display(TerminalScroll::Top);
+        assert_eq!(rows(&term, 0), "abc");
     }
 }
