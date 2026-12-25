@@ -807,6 +807,11 @@ impl Terminal {
                         }));
                 }
 
+                let selected = term
+                    .selection
+                    .as_ref()
+                    .and_then(|selection| selection.to_range(&term));
+
                 let grid = term.grid();
                 for indexed in grid.display_iter() {
                     if indexed.point.line != last_point.unwrap_or(indexed.point).line {
@@ -914,10 +919,7 @@ impl Terminal {
                     }
 
                     // Change color if selected
-                    if let Some(selection) = &term.selection
-                        && let Some(range) = selection.to_range(&term)
-                        && range.contains(indexed.point)
-                    {
+                    if selected.is_some_and(|range| range.contains(indexed.point)) {
                         //TODO: better handling of selection
                         mem::swap(&mut fg, &mut bg);
                     }
