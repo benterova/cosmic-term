@@ -578,6 +578,15 @@ impl Terminal {
         !at_end
     }
 
+    /// Puts the newest line back in full if a finger left it cut off, so that the prompt and new
+    /// output can be read.
+    pub fn show_newest_line(&mut self) {
+        if self.scroll_offset.get() > 0.0 && self.term.lock().grid().display_offset() == 0 {
+            self.scroll_offset.set(0.0);
+            self.needs_update = true;
+        }
+    }
+
     pub fn scroll_to(&self, ratio: f32) {
         self.scroll_offset.set(0.0);
         let mut term = self.term.lock();

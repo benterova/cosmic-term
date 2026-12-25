@@ -1002,6 +1002,9 @@ where
                     if state.touch.is_flinging() {
                         shell.request_redraw();
                     }
+                    if !state.touch.is_down() && !state.touch.is_flinging() {
+                        terminal.show_newest_line();
+                    }
                     // The input method needs the position of the cursor in the new text
                     if terminal.needs_update {
                         terminal.update();
@@ -1422,6 +1425,7 @@ where
                         if !state.touch.is_down() {
                             state.autoscroll.stop();
                             state.dragging = None;
+                            shell.request_redraw();
                         }
                     }
                 }
