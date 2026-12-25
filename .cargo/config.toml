@@ -1,8 +1,16 @@
-# Takes the toolkit from the eyahOS fork. Cargo.lock names the exact revision.
+# Takes the toolkit and the file dialog from the eyahOS forks. Cargo.lock names the exact revision.
 [source.libcosmic]
 git = "https://github.com/pop-os/libcosmic"
 replace-with = "eyahos-libcosmic"
 
 [source.eyahos-libcosmic]
 git = "https://github.com/benterova/libcosmic"
+branch = "eyahos"
+
+[source.cosmic-files]
+git = "https://github.com/pop-os/cosmic-files"
+replace-with = "eyahos-cosmic-files"
+
+[source.eyahos-cosmic-files]
+git = "https://github.com/benterova/cosmic-files"
 branch = "eyahos"
