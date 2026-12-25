@@ -190,7 +190,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Terminal config setup
     let term_config = term::Config {
-        scrolling_history: 100_000,
+        // A full history of one wide tab takes about 36 MB, and all of it is laid out again when
+        // the number of columns changes
+        scrolling_history: 10_000,
         ..term::Config::default()
     };
     // Set up environmental variables for terminal
