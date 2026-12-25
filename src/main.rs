@@ -12,6 +12,7 @@ use cosmic::widget::segmented_button::{InsertPosition, ReorderEvent};
 use cosmic::{
     Application, ApplicationExt, Element, action,
     app::{Core, Settings, Task, context_drawer},
+    config::{TOUCH_TARGET, tablet_mode, touch_size},
     cosmic_config::{self, ConfigSet, CosmicConfigEntry},
     cosmic_theme, executor,
     iced::{
@@ -86,6 +87,9 @@ mod dnd;
 use clap_lex::RawArgs;
 
 static ICON_CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(|| Mutex::new(IconCache::new()));
+
+/// Padding that makes a button with a 16 pixel icon as large as a finger needs
+const SMALL_ICON_TOUCH_PADDING: f32 = (TOUCH_TARGET - 16.0) / 2.0;
 
 pub fn icon_cache_get(name: &'static str, size: u16) -> widget::icon::Icon {
     let mut icon_cache = ICON_CACHE.lock().unwrap();
@@ -3422,7 +3426,7 @@ impl Application for App {
         vec![
             widget::button::custom(icon_cache_get("list-add-symbolic", 16))
                 .on_press(Message::TabNew)
-                .padding(8)
+                .padding(touch_size(8.0, SMALL_ICON_TOUCH_PADDING))
                 .class(style::Button::Icon)
                 .into(),
         ]
@@ -3445,6 +3449,8 @@ impl Application for App {
             ..
         } = cosmic.spacing;
 
+        let small_padding = touch_size(f32::from(space_xxs), SMALL_ICON_TOUCH_PADDING);
+
         let show_pane_borders =
             self.config.show_pane_borders && self.pane_model.panes.panes.len() > 1;
         let pane_corner_radius: iced::border::Radius = {
@@ -3464,7 +3470,7 @@ impl Application for App {
                             .enable_tab_drag(String::from("x-cosmic-term/tab"))
                             .on_reorder(move |event| Message::ReorderTab(pane, event))
                             .tab_drag_threshold(25.)
-                            .button_height(32)
+                            .button_height(touch_size(32.0, TOUCH_TARGET) as u16)
                             .button_spacing(space_xxs)
                             .on_activate(Message::TabActivate)
                             .on_close(|entity| Message::TabClose(Some(entity))),
@@ -3579,7 +3585,11 @@ impl Application for App {
                         Message::FindPrevious
                     }
                 })
-                .width(Length::Fixed(320.0))
+                .width(if tablet_mode() {
+                    Length::Fill
+                } else {
+                    Length::Fixed(320.0)
+                })
                 .trailing_icon(
                     button::custom(icon_cache_get("edit-clear-symbolic", 16))
                         .on_press(Message::FindSearchValueChanged(String::new()))
@@ -3591,7 +3601,7 @@ impl Application for App {
                     widget::tooltip(
                         button::custom(icon_cache_get("go-up-symbolic", 16))
                             .on_press(Message::FindPrevious)
-                            .padding(space_xxs)
+                            .padding(small_padding)
                             .class(style::Button::Icon),
                         widget::text::body(fl!("find-previous")),
                         widget::tooltip::Position::Top,
@@ -3600,16 +3610,21 @@ impl Application for App {
                     widget::tooltip(
                         button::custom(icon_cache_get("go-down-symbolic", 16))
                             .on_press(Message::FindNext)
-                            .padding(space_xxs)
+                            .padding(small_padding)
                             .class(style::Button::Icon),
                         widget::text::body(fl!("find-next")),
                         widget::tooltip::Position::Top,
                     )
                     .into(),
-                    widget::space::horizontal().into(),
+                    // The input takes this space in tablet mode
+                    if tablet_mode() {
+                        widget::space().into()
+                    } else {
+                        widget::space::horizontal().into()
+                    },
                     button::custom(icon_cache_get("window-close-symbolic", 16))
                         .on_press(Message::Find(false))
-                        .padding(space_xxs)
+                        .padding(small_padding)
                         .class(style::Button::Icon)
                         .into(),
                 ])
